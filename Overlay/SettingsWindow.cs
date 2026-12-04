@@ -31,7 +31,9 @@ internal sealed class SettingsWindow : Form
     private PerformanceDetailsWindow? _performanceDetails;
     private bool _gpuScanoutOperationPending;
     private long _nextGpuScanoutProbe;
-    private GpuScanoutProtection.ProbeResult _gpuScanoutProbe;
+    private GpuScanoutProtection.ProbeResult[] _gpuScanoutProbe = [];
+    private Task<GpuScanoutProtection.ProbeResult[]>? _gpuScanoutProbeTask;
+    private string? _gpuScanoutProbeError;
     private readonly string _windowClassName;
     private static readonly string[] ProtectionLevelNames = { "Off", "Software Level", "Hardware Level", "Kernel Level" };
 
@@ -583,7 +585,7 @@ internal sealed class SettingsWindow : Form
 
     private void DrawAntiCaptureSettings(float height)
     {
-        BeginCard("AntiCaptureCard", height, "PROTECTION");
+        BeginCard("AntiCaptureCard", height, "PROTECTION", scrollable: true);
         ImGui.SeparatorText("ANTI-CAPTURE");
         var level = _state.ProtectionLevel;
         ImGui.SetNextItemWidth(-1);
@@ -614,7 +616,7 @@ internal sealed class SettingsWindow : Form
             BeginInvoke(new Action(() => RequestGpuScanoutProtection(requestedState)));
         }
         if (ImGui.IsItemHovered())
-            ImGui.SetTooltip("Blocks hardware capture at the GPU scanout buffer level through the GPU driver.\n\nWhile this option is enabled the related driver file under Win32 is safely backed up and temporarily removed.\n\nEven if you delete the backup theres no need to worry since the file will be restored after a reboot or by reinstalling the GPU driver.");
+            ImGui.SetTooltip("Temporarily backs up and removes nvapi64.dll and NVFBC64.dll from System32. Both files are restored when this option is disabled or the app exits.");
         ImGui.EndDisabled();
         if (!_gpuScanoutOperationPending)
             RefreshGpuScanoutProbe();
@@ -626,13 +628,6 @@ internal sealed class SettingsWindow : Form
         ImGui.TextColored(verificationColor, $"● {_protectionVerification.Label}");
         ImGui.PopTextWrapPos();
         if (ImGui.IsItemHovered()) ImGui.SetTooltip(_protectionVerification.Detail);
-
-        if (!string.IsNullOrWhiteSpace(_protectionVerification.AffinityLabel))
-        {
-            ImGui.PushTextWrapPos(0);
-            ImGui.TextDisabled(_protectionVerification.AffinityLabel);
-            ImGui.PopTextWrapPos();
-        }
 
         if (level == CaptureProtectionLevel.Kernel)
         {
@@ -678,35 +673,62 @@ internal sealed class SettingsWindow : Form
 
     private void RefreshGpuScanoutProbe()
     {
+        if (_gpuScanoutProbeTask is { IsCompleted: true })
+        {
+            try
+            {
+                _gpuScanoutProbe = _gpuScanoutProbeTask.GetAwaiter().GetResult();
+                _gpuScanoutProbeError = null;
+            }
+            catch (Exception ex) { _gpuScanoutProbeError = ex.Message; }
+            _gpuScanoutProbeTask = null;
+        }
         var now = Stopwatch.GetTimestamp();
-        if (now < _nextGpuScanoutProbe) return;
+        if (now < _nextGpuScanoutProbe || _gpuScanoutProbeTask is not null) return;
         _nextGpuScanoutProbe = now + Stopwatch.Frequency * 4;
-        _gpuScanoutProbe = GpuScanoutProtection.ProbeLoadLibrary();
+        _gpuScanoutProbeTask = Task.Run(GpuScanoutProtection.ProbeLoadability);
     }
 
     private void DrawGpuScanoutStatus()
     {
         if (_gpuScanoutOperationPending)
         {
-            ImGui.TextColored(ImGuiTheme.Accent, "● NVAPI CHANGE IN PROGRESS");
+            ImGui.TextColored(ImGuiTheme.Accent, "● NVIDIA DLL CHANGE IN PROGRESS");
             return;
         }
-        if (!_gpuScanoutProbe.FilePresent && !_gpuScanoutProbe.Loadable)
+        if (_gpuScanoutProbeError is not null)
         {
-            ImGui.TextColored(ImGuiTheme.Good, "● NVAPI NOT LOADED · SCANOUT PATH BLOCKED");
+            ImGui.TextColored(ImGuiTheme.Warning, $"● GPU SCANOUT PROBE FAILED: {_gpuScanoutProbeError}");
             return;
         }
-        if (!_gpuScanoutProbe.FilePresent)
+        if (_gpuScanoutProbe.Length == 0)
         {
-            ImGui.TextColored(ImGuiTheme.Warning, "● NVAPI STILL LOADED · RESTART APPS");
+            ImGui.TextColored(ImGuiTheme.Accent, "● CHECKING NVIDIA DLLS");
             return;
         }
-        if (_gpuScanoutProbe.Loadable)
+        var protectionExpected = GpuScanoutProtection.NeedsRestore;
+        var problems = new System.Collections.Generic.List<string>();
+        foreach (var probe in _gpuScanoutProbe)
         {
-            ImGui.TextColored(ImGuiTheme.Warning, "● NVAPI LOADED · CAPTURABLE");
-            return;
+            var label = probe.DllName.Equals("nvapi64.dll", StringComparison.OrdinalIgnoreCase) ? "NVAPI" : "NVFBC";
+            if (protectionExpected)
+            {
+                if (!probe.BackupPresent) problems.Add($"{label} backup missing");
+                if (probe.FilePresent) problems.Add($"{label} still in System32");
+                if (probe.Loadable) problems.Add($"{label} load succeeded");
+            }
+            else
+            {
+                if (!probe.FilePresent) problems.Add($"{label} missing from System32");
+                if (!probe.Loadable) problems.Add($"{label} load failed ({probe.ErrorCode})");
+            }
         }
-        ImGui.TextColored(ImGuiTheme.Warning, $"● NVAPI PRESENT · LOAD FAILED ({_gpuScanoutProbe.ErrorCode})");
+        ImGui.PushTextWrapPos(0);
+        ImGui.TextColored(problems.Count == 0 && protectionExpected ? ImGuiTheme.Good : ImGuiTheme.Warning,
+            problems.Count == 0
+                ? protectionExpected ? "● GPU DLLS · PROTECTED" : "● GPU DLLS · AVAILABLE · CAPTURE POSSIBLE"
+                : $"● GPU DLLS · {string.Join("; ", problems)}");
+        ImGui.PopTextWrapPos();
     }
 
     private void RequestGpuScanoutProtection(bool enabled)
@@ -716,7 +738,7 @@ internal sealed class SettingsWindow : Form
         {
             var result = MessageBox.Show(
                 this,
-                "This option temporarily backs up and removes NVIDIA's nvapi64.dll from System32. It can interrupt NVIDIA-dependent applications. Continue?",
+                "This option temporarily backs up and removes NVIDIA's nvapi64.dll and NVFBC64.dll from System32. It can interrupt NVIDIA-dependent applications. Continue?",
                 "GPU Scanout Capture Protection",
                 MessageBoxButtons.YesNo,
                 MessageBoxIcon.Warning,
@@ -725,7 +747,7 @@ internal sealed class SettingsWindow : Form
         }
 
         _gpuScanoutOperationPending = true;
-        _notification = enabled ? "Removing nvapi64.dll..." : "Restoring nvapi64.dll...";
+        _notification = enabled ? "Removing NVIDIA DLLs..." : "Restoring NVIDIA DLLs...";
         _ = Task.Run(() =>
         {
             Exception? failure = null;
@@ -737,6 +759,8 @@ internal sealed class SettingsWindow : Form
                 {
                     _gpuScanoutOperationPending = false;
                     _nextGpuScanoutProbe = 0;
+                    _gpuScanoutProbeTask = null;
+                    _gpuScanoutProbe = [];
                     _notification = failure is null
                         ? enabled ? "GPU scanout capture protection enabled." : "GPU scanout capture protection disabled."
                         : failure.Message;

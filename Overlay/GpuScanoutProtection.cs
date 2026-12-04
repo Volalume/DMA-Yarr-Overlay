@@ -15,19 +15,29 @@ namespace Overlay;
 internal static class GpuScanoutProtection
 {
     private const string HelperArgument = "--gpu-scanout-helper";
+    private const string ProbeArgument = "--gpu-scanout-probe";
     private const string AdministratorsSid = "*S-1-5-32-544";
     private static string? _helperBackupDirectory;
     private static string? _watchdogSignalPath;
 
-    public static string SystemDllPath => Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.System), "nvapi64.dll");
+    private static readonly string[] DllNames = ["nvapi64.dll", "NVFBC64.dll"];
+    private static readonly string[] BackupNames = ["NV64.dll", "FB.dll"];
+    private static string SystemDllPath(string dllName) => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.System), dllName);
 
     public static string BackupDirectory => _helperBackupDirectory
         ?? Path.Combine(GetExecutableDirectory(), "Backup");
-    public static string BackupDllPath => Path.Combine(BackupDirectory, "nvapi64.dll");
-    public static bool IsActive => !File.Exists(SystemDllPath) && File.Exists(BackupDllPath);
+    private static string NewBackupDllPath(string dllName) => Path.Combine(BackupDirectory,
+        BackupNames[Array.FindIndex(DllNames, name => name.Equals(dllName, StringComparison.OrdinalIgnoreCase))]);
+    private static string BackupDllPath(string dllName)
+    {
+        var current = NewBackupDllPath(dllName);
+        return File.Exists(current) ? current : Path.Combine(BackupDirectory, dllName);
+    }
+    public static bool IsActive => DllNames.All(dllName => !File.Exists(SystemDllPath(dllName)) && File.Exists(BackupDllPath(dllName)));
+    public static bool NeedsRestore => DllNames.Any(dllName => !File.Exists(SystemDllPath(dllName)) && File.Exists(BackupDllPath(dllName)));
 
-    internal readonly record struct ProbeResult(bool FilePresent, bool Loadable, int ErrorCode);
+    internal readonly record struct ProbeResult(string DllName, bool FilePresent, bool BackupPresent, bool Loadable, int ErrorCode);
 
     private static string GetExecutableDirectory()
     {
@@ -36,14 +46,62 @@ internal static class GpuScanoutProtection
         return string.IsNullOrWhiteSpace(directory) ? AppContext.BaseDirectory : directory;
     }
 
-    public static ProbeResult ProbeLoadLibrary()
+    public static ProbeResult[] ProbeLoadability()
     {
-        var filePresent = File.Exists(SystemDllPath);
-        Marshal.SetLastPInvokeError(0);
-        var module = LoadLibrary(SystemDllPath);
-        var error = module == IntPtr.Zero ? Marshal.GetLastWin32Error() : 0;
-        if (module != IntPtr.Zero) FreeLibrary(module);
-        return new(filePresent, module != IntPtr.Zero, error);
+        AppPaths.EnsureDataDirectory();
+        var resultPath = Path.Combine(AppPaths.DataDirectory, $"gpu-scanout-probe-{Guid.NewGuid():N}.result");
+        try
+        {
+            var executable = Environment.ProcessPath
+                ?? throw new InvalidOperationException("Current executable path is unavailable.");
+            var start = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true };
+            start.ArgumentList.Add(ProbeArgument);
+            start.ArgumentList.Add(resultPath);
+            using var process = Process.Start(start)
+                ?? throw new InvalidOperationException("The GPU scanout probe did not start.");
+            if (!process.WaitForExit(5000))
+            {
+                process.Kill();
+                throw new TimeoutException("The GPU scanout probe timed out.");
+            }
+            if (process.ExitCode != 0) throw new InvalidOperationException("The GPU scanout probe failed.");
+            var lines = File.ReadAllLines(resultPath);
+            if (lines.Length != DllNames.Length) throw new InvalidDataException("The GPU scanout probe returned incomplete results.");
+            return DllNames.Select((dllName, index) =>
+            {
+                var fields = lines[index].Split('|');
+                if (fields.Length != 2 || !bool.TryParse(fields[0], out var loadable) ||
+                    !int.TryParse(fields[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var errorCode))
+                    throw new InvalidDataException("The GPU scanout probe returned invalid results.");
+                return new ProbeResult(dllName, File.Exists(SystemDllPath(dllName)),
+                    File.Exists(BackupDllPath(dllName)), loadable, errorCode);
+            }).ToArray();
+        }
+        finally
+        {
+            try { File.Delete(resultPath); } catch { }
+        }
+    }
+
+    public static bool TryRunProbe(string[] args, out int exitCode)
+    {
+        exitCode = 0;
+        if (args.Length < 2 || !args[1].Equals(ProbeArgument, StringComparison.OrdinalIgnoreCase)) return false;
+        try
+        {
+            if (args.Length != 3) throw new ArgumentException("Invalid GPU scanout probe arguments.");
+            var results = DllNames.Select(dllName =>
+            {
+                Marshal.SetLastPInvokeError(0);
+                var module = LoadLibrary(SystemDllPath(dllName));
+                var errorCode = module == IntPtr.Zero ? Marshal.GetLastWin32Error() : 0;
+                if (module != IntPtr.Zero) FreeLibrary(module);
+                return $"{module != IntPtr.Zero}|{errorCode.ToString(CultureInfo.InvariantCulture)}";
+            });
+            File.WriteAllLines(args[2], results);
+        }
+        catch { exitCode = 1; }
+        return true;
     }
 
     public static void SetEnabled(bool enabled)
@@ -113,7 +171,7 @@ internal static class GpuScanoutProtection
 
     public static void RestoreBeforeExit()
     {
-        if (!IsActive) return;
+        if (!NeedsRestore) return;
         if (!RequestWatchdogRestore("exit", TimeSpan.FromSeconds(8)))
             Logger.Error("The GPU scanout restore watchdog did not confirm restoration before exit.");
     }
@@ -121,7 +179,7 @@ internal static class GpuScanoutProtection
     private static bool RequestWatchdogRestore(string reason, TimeSpan timeout)
     {
         var signalPath = _watchdogSignalPath;
-        if (!IsActive)
+        if (!NeedsRestore)
         {
             _watchdogSignalPath = null;
             return true;
@@ -138,14 +196,14 @@ internal static class GpuScanoutProtection
         var stopwatch = Stopwatch.StartNew();
         while (stopwatch.Elapsed < timeout)
         {
-            if (!IsActive)
+            if (!NeedsRestore)
             {
                 _watchdogSignalPath = null;
                 return true;
             }
             Thread.Sleep(50);
         }
-        return !IsActive;
+        return !NeedsRestore;
     }
 
     private static string WaitForHelperResult(Process process, string resultPath, TimeSpan timeout)
@@ -203,6 +261,9 @@ internal static class GpuScanoutProtection
         {
             exitCode = 1;
             WriteResult(resultPath, $"ERROR|{ex.GetType().Name}: {ex.Message}");
+            if (args.Length == 7 && args[2].Equals("enable", StringComparison.OrdinalIgnoreCase) && NeedsRestore &&
+                int.TryParse(args[5], NumberStyles.None, CultureInfo.InvariantCulture, out var parentProcessId))
+                WatchParentAndRestore(parentProcessId, args[6]);
         }
         return true;
     }
@@ -210,7 +271,7 @@ internal static class GpuScanoutProtection
     private static void WatchParentAndRestore(int parentProcessId, string signalPath)
     {
         // The main app uses the normal shutdown priority. Keeping this helper at a
-        // lower priority lets it restore NVAPI after the app exits during shutdown.
+        // lower priority lets it restore the NVIDIA DLLs after the app exits during shutdown.
         SetProcessShutdownParameters(0x100, 0);
         var reason = "process-exit";
         try
@@ -223,7 +284,7 @@ internal static class GpuScanoutProtection
             {
                 while (parent is { HasExited: false })
                 {
-                    if (File.Exists(SystemDllPath)) return;
+                    if (!NeedsRestore) return;
                     if (File.Exists(signalPath))
                     {
                         try { reason = File.ReadAllText(signalPath).Trim(); } catch { }
@@ -233,16 +294,16 @@ internal static class GpuScanoutProtection
                 }
             }
 
-            if (File.Exists(SystemDllPath)) return;
+            if (!NeedsRestore) return;
             var message = DisableElevated();
-            Logger.Info($"Automatic NVAPI restore completed ({reason}): {message}");
+            Logger.Info($"Automatic NVIDIA DLL restore completed ({reason}): {message}");
             if (!string.Equals(reason, "manual", StringComparison.OrdinalIgnoreCase))
-                ShowRestoreNotification(true, "NVIDIA NVAPI was restored automatically.");
+                ShowRestoreNotification(true, "NVIDIA DLLs were restored automatically.");
         }
         catch (Exception ex)
         {
-            Logger.Error($"Automatic NVAPI restore failed: {ex}");
-            ShowRestoreNotification(false, $"Automatic NVAPI restore failed: {ex.Message}");
+            Logger.Error($"Automatic NVIDIA DLL restore failed: {ex}");
+            ShowRestoreNotification(false, $"Automatic NVIDIA DLL restore failed: {ex.Message}");
         }
         finally
         {
@@ -386,13 +447,30 @@ internal static class GpuScanoutProtection
 
     private static string EnableElevated()
     {
-        var source = SystemDllPath;
-        var backup = BackupDllPath;
         Directory.CreateDirectory(BackupDirectory);
+        try
+        {
+            return string.Join(" ", DllNames.Select(EnableDllElevated));
+        }
+        catch (Exception enableError)
+        {
+            try { DisableElevated(restoreOnlyBackedUp: true); }
+            catch (Exception restoreError)
+            {
+                throw new AggregateException("GPU scanout protection failed and rollback was incomplete.", enableError, restoreError);
+            }
+            throw;
+        }
+    }
+
+    private static string EnableDllElevated(string dllName)
+    {
+        var source = SystemDllPath(dllName);
+        var backup = NewBackupDllPath(dllName);
         if (!File.Exists(source))
         {
-            if (File.Exists(backup)) return "The NVIDIA DLL is already backed up and absent from System32.";
-            throw new FileNotFoundException("The NVIDIA NVAPI DLL was not found in System32.", source);
+            if (File.Exists(backup)) return $"{dllName} is already backed up and absent from System32.";
+            throw new FileNotFoundException($"The NVIDIA {dllName} DLL was not found in System32.", source);
         }
 
         var reusedBackup = File.Exists(backup) && FilesMatch(backup, source);
@@ -404,10 +482,10 @@ internal static class GpuScanoutProtection
         }
         ForceDelete(source);
         return reusedBackup
-            ? "Reused the existing NVAPI backup and removed the System32 link."
+            ? $"Reused the existing {dllName} backup and removed the System32 link."
             : linkedBackup
-                ? "Linked nvapi64.dll into Backup and removed the System32 link."
-                : "Copied nvapi64.dll into Backup and removed the System32 file.";
+                ? $"Linked {dllName} into Backup and removed the System32 link."
+                : $"Copied {dllName} into Backup and removed the System32 file.";
     }
 
     private static bool FilesMatch(string firstPath, string secondPath)
@@ -446,23 +524,38 @@ internal static class GpuScanoutProtection
         File.Delete(path);
     }
 
-    private static string DisableElevated()
+    private static string DisableElevated(bool restoreOnlyBackedUp = false)
     {
-        var source = SystemDllPath;
-        var backup = BackupDllPath;
-        if (!File.Exists(backup))
-            throw new FileNotFoundException("The NVAPI backup was not found.", backup);
-        if (File.Exists(source)) return "nvapi64.dll is already present in System32.";
+        var messages = new System.Collections.Generic.List<string>();
+        var failures = new System.Collections.Generic.List<Exception>();
+        foreach (var dllName in DllNames)
+        {
+            if (restoreOnlyBackedUp && !File.Exists(BackupDllPath(dllName))) continue;
+            try { messages.Add(DisableDllElevated(dllName)); }
+            catch (Exception ex) { failures.Add(ex); }
+        }
+        if (failures.Count != 0)
+            throw new AggregateException("One or more NVIDIA DLLs could not be restored.", failures);
+        return string.Join(" ", messages);
+    }
 
-        var restoreSource = FindDriverStoreSource(backup) ?? backup;
+    private static string DisableDllElevated(string dllName)
+    {
+        var source = SystemDllPath(dllName);
+        var backup = BackupDllPath(dllName);
+        if (File.Exists(source)) return $"{dllName} is already present in System32.";
+        if (!File.Exists(backup))
+            throw new FileNotFoundException($"The {dllName} backup was not found.", backup);
+
+        var restoreSource = FindDriverStoreSource(backup, dllName) ?? backup;
         var linkedRestore = CreateHardLinkOrCopy(source, restoreSource);
-        if (!linkedRestore) return "Restored nvapi64.dll to System32 from a file copy.";
+        if (!linkedRestore) return $"Restored {dllName} to System32 from a file copy.";
         return restoreSource.Equals(backup, StringComparison.OrdinalIgnoreCase)
             ? "Restored the System32 link from Backup."
             : "Restored the original DriverStore link to System32.";
     }
 
-    private static string? FindDriverStoreSource(string referencePath)
+    private static string? FindDriverStoreSource(string referencePath, string dllName)
     {
         var systemDirectory = Environment.GetFolderPath(Environment.SpecialFolder.System);
         var driverStore = Path.Combine(systemDirectory, "DriverStore", "FileRepository");
@@ -472,7 +565,7 @@ internal static class GpuScanoutProtection
         var referenceVersion = FileVersionInfo.GetVersionInfo(referencePath).FileVersion;
         try
         {
-            return Directory.EnumerateFiles(driverStore, "nvapi64.dll", SearchOption.AllDirectories)
+            return Directory.EnumerateFiles(driverStore, dllName, SearchOption.AllDirectories)
                 .Select(path => new FileInfo(path))
                 .Where(file => file.Length == reference.Length &&
                     string.Equals(
@@ -485,7 +578,7 @@ internal static class GpuScanoutProtection
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or IOException)
         {
-            Logger.Info($"DriverStore NVAPI lookup unavailable; using Backup link: {ex.Message}");
+            Logger.Info($"DriverStore {dllName} lookup unavailable; using Backup link: {ex.Message}");
             return null;
         }
     }
@@ -498,13 +591,13 @@ internal static class GpuScanoutProtection
         try
         {
             File.Copy(existingPath, newPath, overwrite: false);
-            Logger.Info($"NVAPI hard-link creation failed with Win32 {hardLinkError}; used a file copy instead.");
+            Logger.Info($"Hard-link creation for {Path.GetFileName(newPath)} failed with Win32 {hardLinkError}; used a file copy instead.");
             return false;
         }
         catch (Exception copyError) when (copyError is IOException or UnauthorizedAccessException)
         {
             throw new IOException(
-                $"Could not create the NVAPI destination. Hard link failed with Win32 {hardLinkError}: " +
+                $"Could not create {Path.GetFileName(newPath)}. Hard link failed with Win32 {hardLinkError}: " +
                 $"{new Win32Exception(hardLinkError).Message}. File copy also failed: {copyError.Message}",
                 copyError);
         }
@@ -512,7 +605,7 @@ internal static class GpuScanoutProtection
 
     private static void ForceDelete(string path)
     {
-        var scriptPath = Path.Combine(AppPaths.DataDirectory, $"delete-nvapi-{Guid.NewGuid():N}.cmd");
+        var scriptPath = Path.Combine(AppPaths.DataDirectory, $"delete-nvidia-dll-{Guid.NewGuid():N}.cmd");
         var escapedPath = path.Replace("\"", "\"\"");
         var script = string.Join("\r\n",
             "@echo off",
@@ -695,13 +788,13 @@ internal static class GpuScanoutProtection
     [DllImport("kernel32.dll", EntryPoint = "LoadLibraryW", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr LoadLibrary(string fileName);
 
-    [DllImport("kernel32.dll", EntryPoint = "CreateHardLinkW", CharSet = CharSet.Unicode, SetLastError = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool CreateHardLink(string newFileName, string existingFileName, IntPtr securityAttributes);
-
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool FreeLibrary(IntPtr module);
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateHardLinkW", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CreateHardLink(string newFileName, string existingFileName, IntPtr securityAttributes);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

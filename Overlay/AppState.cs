@@ -198,7 +198,7 @@ internal sealed class AppState : IDisposable
     }
     public void SetGpuScanoutCaptureProtection(bool value)
     {
-        if (value == GpuScanoutProtection.IsActive) return;
+        if (value ? GpuScanoutProtection.IsActive : !GpuScanoutProtection.NeedsRestore) return;
         GpuScanoutProtection.SetEnabled(value);
         StateChanged?.Invoke();
     }
@@ -369,12 +369,27 @@ internal sealed class AppState : IDisposable
         var expectedSettingsAffinity = WindowCaptureProtection.GetExpectedAffinity(EffectiveSoftwareAntiCaptureMode, out _);
         var settingsVerified = settingsAffinity.Success && settingsAffinity.Value == expectedSettingsAffinity;
         var windowVerified = windows.Overlay.Verified && windows.Hud.Verified && settingsVerified;
-        var actual = $"Overlay {windows.Overlay.ActualLabel} / HUD {windows.Hud.ActualLabel}";
         var offModesMatch = windows.Overlay.Requested == AntiCaptureMode.Off && windows.Hud.Requested == AntiCaptureMode.Off;
         var softwareModesMatch = windows.Overlay.Requested == _settings.AntiCapture && windows.Hud.Requested == _settings.AntiCapture;
         var hardwareModesMatch = windows.Overlay.Requested == AntiCaptureMode.Off && windows.Hud.Requested == AntiCaptureMode.Off;
         var requested = $"requested Overlay {windows.Overlay.Requested} / HUD {windows.Hud.Requested} / Settings {EffectiveSoftwareAntiCaptureMode}";
         var affinityLabel = $"Affinity: Overlay {windows.Overlay.ActualLabel} | HUD {windows.Hud.ActualLabel} | Settings {settingsAffinity.Label}";
+        var expectedWindowMode = ProtectionLevel == CaptureProtectionLevel.Software ? _settings.AntiCapture : AntiCaptureMode.Off;
+        var expectedWindowAffinity = WindowCaptureProtection.GetExpectedAffinity(expectedWindowMode, out _);
+        var affinityIssues = new List<string>();
+        if (windows.Overlay.Requested != expectedWindowMode)
+            affinityIssues.Add($"Overlay requested {windows.Overlay.Requested}, expected {expectedWindowMode}");
+        if (!windows.Overlay.Verified || windows.Overlay.ActualAffinity != expectedWindowAffinity)
+            affinityIssues.Add($"Overlay {windows.Overlay.ActualLabel} ({windows.Overlay.Detail}), expected {FormatAffinity(expectedWindowAffinity)}");
+        if (windows.Hud.Requested != expectedWindowMode)
+            affinityIssues.Add($"HUD requested {windows.Hud.Requested}, expected {expectedWindowMode}");
+        if (!windows.Hud.Verified || windows.Hud.ActualAffinity != expectedWindowAffinity)
+            affinityIssues.Add($"HUD {windows.Hud.ActualLabel} ({windows.Hud.Detail}), expected {FormatAffinity(expectedWindowAffinity)}");
+        if (!settingsAffinity.Success || settingsAffinity.Value != expectedSettingsAffinity)
+            affinityIssues.Add($"Settings {settingsAffinity.Label}, expected {FormatAffinity(expectedSettingsAffinity)}");
+        var affinitySummary = affinityIssues.Count == 0
+            ? "AFFINITY MATCHED"
+            : $"AFFINITY MISMATCH · {string.Join("; ", affinityIssues)}";
         if (ProtectionLevel == CaptureProtectionLevel.Kernel && !string.Equals(_lastKernelAffinityLog, affinityLabel, StringComparison.Ordinal))
         {
             _lastKernelAffinityLog = affinityLabel;
@@ -387,19 +402,26 @@ internal sealed class AppState : IDisposable
         return ProtectionLevel switch
         {
             CaptureProtectionLevel.Off => new(windowVerified && offModesMatch, !windowVerified || !offModesMatch,
-                $"OFF · {actual}", $"{requested}; {windows.Detail}", affinityLabel),
+                $"OFF · {affinitySummary}", $"{requested}; {windows.Detail}; {affinityLabel}", affinityLabel),
             CaptureProtectionLevel.Software => new(windowVerified && softwareModesMatch, !windowVerified || !softwareModesMatch,
-                $"SOFTWARE {_settings.AntiCapture.ToString().ToUpperInvariant()} · {actual}", $"{requested}; {windows.Detail}", affinityLabel),
+                $"SOFTWARE {_settings.AntiCapture.ToString().ToUpperInvariant()} · {affinitySummary}", $"{requested}; {windows.Detail}; {affinityLabel}", affinityLabel),
             CaptureProtectionLevel.Hardware => new(windowVerified && hardwareModesMatch && gpu.Active, gpu.Blocked || !windowVerified || !hardwareModesMatch,
-                $"HARDWARE {(gpu.Active ? "ACTIVE" : gpu.Summary.ToUpperInvariant())} · {actual}", $"GPU protected/display-only. {gpu.Detail} | {requested}; {windows.Detail}", affinityLabel),
+                $"HARDWARE {(gpu.Active ? "ACTIVE" : gpu.Summary.ToUpperInvariant())} · {affinitySummary}", $"GPU protected/display-only. {gpu.Detail} | {requested}; {windows.Detail}; {affinityLabel}", affinityLabel),
             CaptureProtectionLevel.Kernel => new(_kernelProtection.State.Active && kernelAffinityIsNone,
                 _kernelProtection.State.Failed || !kernelAffinityIsNone,
-                $"KERNEL · {_kernelProtection.State.Summary}",
+                $"KERNEL · {_kernelProtection.State.Summary} · {affinitySummary}",
                 $"{_kernelProtection.State.Detail} {affinityLabel}",
                 affinityLabel),
             _ => new(false, true, "UNKNOWN PROTECTION LEVEL", "The saved protection level is invalid.")
         };
     }
+    private static string FormatAffinity(uint affinity) => affinity switch
+    {
+        NativeMethods.WdaNone => "OFF",
+        NativeMethods.WdaMonitor => "BLACK",
+        NativeMethods.WdaExcludeFromCapture => "EXCLUDE",
+        _ => $"0x{affinity:X}"
+    };
     private static DisplayAffinityReading ReadDisplayAffinity(IntPtr handle)
     {
         if (handle == IntPtr.Zero || !NativeMethods.IsWindow(handle))

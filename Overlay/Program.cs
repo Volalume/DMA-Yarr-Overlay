@@ -11,6 +11,11 @@ internal static class Program
     private static void Main()
     {
         var args = Environment.GetCommandLineArgs();
+        if (GpuScanoutProtection.TryRunProbe(args, out var probeExitCode))
+        {
+            Environment.ExitCode = probeExitCode;
+            return;
+        }
         if (GpuScanoutProtection.TryRunHelper(args, out var helperExitCode))
         {
             Environment.ExitCode = helperExitCode;
